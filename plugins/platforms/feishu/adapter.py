@@ -323,6 +323,11 @@ class FeishuAdapterSettings:
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
+    # Knowledge-card action handler (profile-local, JMap): snapshotted at construction because the
+    # callback runs on the lark_oapi WS thread with no secret scope -- a scoped/env read there
+    # would return another profile's value or nothing (#multiplex migration 2026-10-27).
+    knowledge_action_handler: str = ""
+    knowledge_action_chat_id: str = ""
 
 
 @dataclass
@@ -1419,6 +1424,10 @@ class FeishuAdapter(BasePlatformAdapter):
             default_group_policy=str(extra.get("default_group_policy", "")).strip().lower(),
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
+            knowledge_action_handler=str(extra.get("knowledge_action_handler")
+                                         or _get_scoped_secret("FEISHU_KNOWLEDGE_ACTION_HANDLER", "")).strip(),
+            knowledge_action_chat_id=str(extra.get("knowledge_action_chat_id")
+                                         or _get_scoped_secret("FEISHU_KNOWLEDGE_CHAT_ID", "")).strip(),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -2257,7 +2266,7 @@ class FeishuAdapter(BasePlatformAdapter):
 
     def _handle_knowledge_card_action(self, *, event: Any, action_value: Dict[str, Any]) -> Any:
         """Run the configured profile-local knowledge-card handler synchronously."""
-        handler_raw = os.getenv("FEISHU_KNOWLEDGE_ACTION_HANDLER", "").strip()
+        handler_raw = self._knowledge_action_handler  # construction-time snapshot; WS thread has no scope
         if not handler_raw:
             return self._knowledge_callback_response({"card": self._simple_callback_card("JMap 知识审阅：未配置", "知识审阅处理器尚未配置。", "red")})
         handler = Path(handler_raw).expanduser().resolve()
@@ -2274,7 +2283,7 @@ class FeishuAdapter(BasePlatformAdapter):
         chat_id = str(getattr(context, "open_chat_id", "") or "")
         message_id = str(getattr(context, "open_message_id", "") or "")
         open_id = str(getattr(getattr(event, "operator", None), "open_id", "") or "")
-        required_chat = os.getenv("FEISHU_KNOWLEDGE_CHAT_ID", "").strip()
+        required_chat = self._knowledge_action_chat_id
         if not self._is_interactive_operator_authorized(open_id) or (required_chat and required_chat != chat_id):
             logger.warning("[Feishu] unauthorized knowledge card action by %s in %s", open_id or "<unknown>", chat_id or "<unknown>")
             return self._knowledge_callback_response({"card": self._simple_callback_card("JMap 知识审阅：未执行", "该审阅操作没有权限。", "red")})
