@@ -83,11 +83,49 @@ def _close_submitted_coro(coro, _loop):
     return SimpleNamespace(add_done_callback=lambda *_args, **_kwargs: None)
 
 
+def test_knowledge_handler_keeps_owner_home_on_sdk_thread(tmp_path, monkeypatch):
+    """Real handler subprocesses keep their owner across A -> B -> A SDK callbacks."""
+    import threading
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from agent import secret_scope
+
+    monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", True)
+    adapters = []
+    for name in ("a", "b"):
+        home = tmp_path / name
+        scripts = home / "scripts"
+        scripts.mkdir(parents=True)
+        handler = scripts / "knowledge.py"
+        handler.write_text("import json, sys\njson.load(sys.stdin)\nprint(json.dumps({'owner': " + repr(name) + "}))\n")
+        (home / ".env").write_text(
+            f"FEISHU_KNOWLEDGE_ACTION_HANDLER={handler}\n"
+            "FEISHU_KNOWLEDGE_CHAT_ID=oc_12345\n"
+        )
+        token = set_hermes_home_override(home)
+        scope = secret_scope.set_secret_scope(secret_scope.build_profile_secret_scope(home), profile_home=home)
+        try:
+            adapter = FeishuAdapter(PlatformConfig(enabled=True))
+            adapter._knowledge_callback_response = lambda result: result
+            adapters.append(adapter)
+        finally:
+            secret_scope.reset_secret_scope(scope)
+            reset_hermes_home_override(token)
+
+    for index in (0, 1, 0):
+        results = []
+        data = _make_card_action_data({"knowledge_action": "retain"}, token="")
+        thread = threading.Thread(target=lambda: results.append(adapters[index]._handle_knowledge_card_action(
+            event=data.event, action_value=data.event.action.value)))
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert results == [{"owner": ("a", "b")[index]}]
+
+
 class TestFeishuKnowledgeCardAction:
     """Profile-local deterministic handler; no agent turn is involved."""
 
     def test_runs_handler_with_authenticated_context(self, monkeypatch):
-        adapter = _make_adapter()
         data = _make_card_action_data({"knowledge_action": "retain", "candidate_id": "abc"})
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
@@ -101,17 +139,21 @@ class TestFeishuKnowledgeCardAction:
                  patch.object(feishu_module, "P2CardActionTriggerResponse", MagicMock()), \
                  patch.object(feishu_module, "CallBackCard", MagicMock()), \
                  patch.object(feishu_module.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "card": {"header": {}}}))) as run:
+                adapter = _make_adapter()
                 response = adapter._handle_knowledge_card_action(event=data.event, action_value=data.event.action.value)
         assert response is not None
         assert json.loads(run.call_args.kwargs["input"]) == {"knowledge_action": "retain", "candidate_id": "abc", "actor": "ou_user1", "chat_id": "oc_12345", "message_id": "om_clicked"}
 
-    def test_rejects_handler_outside_profile_scripts(self, monkeypatch):
-        adapter = _make_adapter()
+    def test_rejects_handler_outside_profile_scripts(self, monkeypatch, tmp_path):
         data = _make_card_action_data({"knowledge_action": "retain"})
         monkeypatch.setenv("FEISHU_KNOWLEDGE_ACTION_HANDLER", "/tmp/not-allowed.py")
-        with tempfile.TemporaryDirectory() as temp, patch.object(feishu_module, "get_hermes_home", return_value=Path(temp)):
+        with patch.object(feishu_module, "get_hermes_home", return_value=tmp_path):
+            adapter = _make_adapter()
+        adapter._knowledge_callback_response = lambda result: result
+        with patch.object(feishu_module.subprocess, "run") as run:
             response = adapter._handle_knowledge_card_action(event=data.event, action_value=data.event.action.value)
-        assert response is None or response is not False
+        run.assert_not_called()
+        assert response["card"]["elements"][0]["content"] == "知识审阅处理器路径无效。"
 
 
 # ===========================================================================

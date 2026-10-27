@@ -1306,6 +1306,7 @@ class FeishuAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.FEISHU)
         self._settings = self._load_settings(config.extra or {})
+        self._knowledge_scripts_root = (get_hermes_home() / "scripts").resolve()
         self._apply_settings(self._settings)
         self._client: Optional[Any] = None
         # Adapter-owned pool for blocking SDK calls, recreated on demand: a torn-down default
@@ -2270,7 +2271,7 @@ class FeishuAdapter(BasePlatformAdapter):
         if not handler_raw:
             return self._knowledge_callback_response({"card": self._simple_callback_card("JMap 知识审阅：未配置", "知识审阅处理器尚未配置。", "red")})
         handler = Path(handler_raw).expanduser().resolve()
-        allowed_root = (get_hermes_home() / "scripts").resolve()
+        allowed_root = self._knowledge_scripts_root  # SDK callback threads have no profile scope
         try:
             handler.relative_to(allowed_root)
         except ValueError:
