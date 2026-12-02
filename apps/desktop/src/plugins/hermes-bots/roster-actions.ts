@@ -18,12 +18,13 @@ import {
   rosterWatermarks,
   saveSelectedRosterBot
 } from './bot-state'
-import { CANONICAL_CHAT_TITLE, notifyBotOpenFailure, openBotCanonicalChat, prepareBotSource } from './canonical-chat'
-import { $botMeta, botActivitySession, botRosterKey, botSelectionKey, newBotChat } from './data'
+import { isStaleBotChatTile, notifyBotOpenFailure, openBotCanonicalChat, prepareBotSource } from './canonical-chat'
+import type { BotChatOpenIntent } from './canonical-chat'
+import { $botMeta, botActivitySession, botRosterKey, botSelectionKey } from './data'
 import { $groupChats, $groupChatWorkspace } from './group-chat'
 import { openGroupChat } from './group-chat-view'
 import { liveGroupChatNames } from './group-membership'
-import { closeGroupChatMainTab } from './group-panes'
+import { closeGroupChatMainTab, groupOpenOrigin } from './group-panes'
 import { displayName } from './labels'
 import { botRosterMeta, botWorkspaceOwnerKey, setBotsWorkspaceOwner } from './routing'
 import { botCanonicalSessionId } from './row-helpers'
@@ -197,13 +198,12 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
     return null
   }
 
-  const isStaleTile = (tile: { storedSessionId: string; workspaceTabTitle?: string }) =>
-    typeof tile.workspaceTabTitle === 'string' &&
-    tile.workspaceTabTitle === CANONICAL_CHAT_TITLE &&
-    !canonicalIds.includes(String(tile.storedSessionId))
-
   try {
-    const focused = host.focusOpenWorkspaceSession(botWorkspaceOwnerKey(bot), isStaleTile, canonicalIds)
+    const focused = host.focusOpenWorkspaceSession(
+      botWorkspaceOwnerKey(bot),
+      isStaleBotChatTile(canonicalIds),
+      canonicalIds
+    )
 
     return typeof focused === 'string' && focused
       ? { registryId: String(canonical!.id), storedSessionId: focused }
@@ -224,7 +224,17 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
  *  conversations ("[Bots] - Sessions is not in sync again"). The workspace
  *  remembers only this transient opened-view observation; it never stores or
  *  resolves a canonical-chat id. */
-export async function openRosterBot(bot: RosterRow): Promise<boolean> {
+export interface OpenRosterBotOptions {
+  /** `tab`: open the Bot Chat as a stacked tab beside the current chat
+   *  (⌘/⌃-click, "Open in new tab") instead of loading it into main. An
+   *  already-open Bot Chat is fronted either way. */
+  intent?: BotChatOpenIntent
+}
+
+export async function openRosterBot(
+  bot: RosterRow,
+  { intent = 'in-place' }: OpenRosterBotOptions = {}
+): Promise<boolean> {
   const generation = bumpBotOpenGeneration()
   const key = botRosterKey(bot)
   const meta = botRosterMeta(bot, $botMeta.get())
@@ -269,7 +279,7 @@ export async function openRosterBot(bot: RosterRow): Promise<boolean> {
       return
     }
 
-    openGroupChat(currentGroup)
+    openGroupChat(currentGroup, groupOpenOrigin(currentGroup))
   }
 
   // The persisted half of clear-on-open. The transient dot is retired by
@@ -325,7 +335,10 @@ export async function openRosterBot(bot: RosterRow): Promise<boolean> {
   }
 
   try {
-    const opened = await openBotCanonicalChat(bot, { openingStillCurrent: () => generation === getBotOpenGeneration() })
+    const opened = await openBotCanonicalChat(bot, {
+      intent,
+      openingStillCurrent: () => generation === getBotOpenGeneration()
+    })
 
     if (generation !== getBotOpenGeneration()) {
       settlePendingBotOpen(generation)
@@ -350,6 +363,11 @@ export async function openRosterBot(bot: RosterRow): Promise<boolean> {
 
       return true
     }
+
+    // A current click always lands on Bot Chat: openBotCanonicalChat finds it
+    // or creates it as the canonical row. Never fall through to a generic new
+    // chat — that opened an unrelated draft beside the real one (#130980).
+    throw new Error(`Could not confirm ${bot.name}'s Bot Chat registry — not opening another chat`)
   } catch (error) {
     if (generation === getBotOpenGeneration()) {
       $openBotChat.set(null)
@@ -361,25 +379,6 @@ export async function openRosterBot(bot: RosterRow): Promise<boolean> {
 
     return false
   }
-
-  // An older Desktop without the profile-scoped draft API has no safe fallback:
-  // do not navigate the current workspace or create a draft on the wrong owner.
-  if (typeof host.newChat !== 'function') {
-    $openBotChat.set(null)
-    restorePreviousGroup()
-    settlePendingBotOpen(generation)
-
-    return false
-  }
-
-  $openBotChat.set({
-    key,
-    openedRegistryId: ''
-  })
-  newBotChat(bot)
-  settlePendingBotOpen(generation)
-
-  return true
 }
 
 /** Bot-open handoff: capture the selected group and retire its registered
